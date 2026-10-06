@@ -7,7 +7,7 @@ import {IAeternumVault} from "./interfaces/IAeternumVault.sol";
 /**
  * @title  AeternumVault
  * @author Aeternum Labs
- * @notice A non-custodial, automated inheritance protocol for Ethereum assets.
+ * @notice A trustless, non-custodial asset recovery & inheritance protocol on Ethereum.
  *
  *
  * @dev    SYSTEM OVERVIEW
