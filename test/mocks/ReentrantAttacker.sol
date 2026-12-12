@@ -37,6 +37,16 @@ import {IAeternumVault} from "../../src/interfaces/IAeternumVault.sol";
  *         ETH flows to that EOA — this contract's receive() is never invoked and
  *         the reentrancy path is never exercised. The attack must originate from
  *         the backup address to fire the callback.
+ *
+ *         WHY RECORD WHETHER EACH CALL REVERTED?
+ *         ─────────────────────────────────────────────────────────────────────
+ *         CEI alone makes the reentrant `triggerRecovery` a silent no-op, so
+ *         "balance is 0 and ETH arrived once" cannot tell a working
+ *         `nonReentrant` guard apart from a missing one. `triggerRecovery`
+ *         never reverts on its own, so a caught revert there can only come from
+ *         the guard. `register` is called with arguments that are valid in every
+ *         other respect, so a caught revert there can only come from the guard
+ *         too. The flags let the test assert that the guard itself fired.
  */
 contract ReentrantAttacker {
     IAeternumVault public immutable target;
@@ -44,6 +54,12 @@ contract ReentrantAttacker {
 
     bool public attackEnabled;
     uint256 public reentrancyAttempts;
+
+    /// @dev True if the reentrant `triggerRecovery` call reverted (blocked by nonReentrant).
+    bool public triggerRecoveryReverted;
+
+    /// @dev True if the reentrant `register` call reverted (blocked by nonReentrant).
+    bool public registerReverted;
 
     /// @dev The wallet address to re-target in the reentrant callback.
     ///      Set this to the victim wallet before triggering recovery.
@@ -81,8 +97,9 @@ contract ReentrantAttacker {
      *        `register`        — reverts via ReentrancyGuard (ENTERED state).
      *
      *      Both reverts are caught so `receive()` itself succeeds, allowing the
-     *      outer ETH transfer to complete and `reentrancyAttempts` to be read
-     *      by the test to confirm the attack path was actually reached.
+     *      outer ETH transfer to complete. Whether each call reverted is recorded
+     *      in `triggerRecoveryReverted` / `registerReverted`, and
+     *      `reentrancyAttempts` lets the test confirm the attack path was reached.
      */
     receive() external payable {
         if (attackEnabled && victimWallet != address(0)) {
@@ -91,12 +108,19 @@ contract ReentrantAttacker {
             }
 
             // Attempt 1: re-enter triggerRecovery for the same wallet mid-execution.
-            // Both nonReentrant and CEI independently defeat this.
-            try target.triggerRecovery(victimWallet) {} catch {}
+            // Both nonReentrant and CEI independently defeat this; only nonReentrant reverts.
+            try target.triggerRecovery(victimWallet) {}
+            catch {
+                triggerRecoveryReverted = true;
+            }
 
             // Attempt 2: register mid-execution as a secondary reentrancy vector.
-            // Blocked by nonReentrant on register().
-            try target.register{value: 0}(owner, 180 days) {} catch {}
+            // The period is the vault's own minimum so the call is valid in every other
+            // respect: a revert here can only come from nonReentrant on register().
+            try target.register{value: 0}(owner, target.MIN_INACTIVITY_PERIOD()) {}
+            catch {
+                registerReverted = true;
+            }
         }
     }
 
