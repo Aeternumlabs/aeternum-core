@@ -114,8 +114,22 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
 
     /// --- MODIFIERS ---
     /// @dev Reverts if the caller does not have an active or abandoned recovery config.
+    ///      Only for functions that must stay reachable after abandonment so the owner
+    ///      can get funds out: `withdrawAll`, `send` and `cancelRecovery`.
     modifier onlyRegistered() {
         if (!s_configs[msg.sender].isActive && !s_configs[msg.sender].isAbandoned) {
+            revert AeternumVault__NotRegistered();
+        }
+        _;
+    }
+
+    /// @dev Reverts unless the caller's recovery config is active. An abandoned wallet is
+    ///      not monitored, so calls that would only look like protection (deposit,
+    ///      ping, backup or period updates) revert with {WalletAbandoned}. The only way
+    ///      back into monitoring is `register()`.
+    modifier onlyActive() {
+        if (!s_configs[msg.sender].isActive) {
+            if (s_configs[msg.sender].isAbandoned) revert AeternumVault__WalletAbandoned();
             revert AeternumVault__NotRegistered();
         }
         _;
@@ -145,6 +159,9 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
      *
      * @dev    The caller's address is treated as the "primary wallet" being protected.
      *         Registration with 0 balance is valid; the user can `deposit()` later.
+     *
+     *         This is also the only way back into monitoring after abandonment: any
+     *         balance left in an abandoned vault is carried into the new registration.
      *
      *         Emits {RecoveryRegistered} and, if ETH is deposited, {Deposited}.
      *
@@ -191,14 +208,17 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
 
     /**
      * @notice Deposit ETH into the recovery vault.
-     * @dev    Resets the inactivity timer. The caller must already be registered.
+     * @dev    Resets the inactivity timer and the failed-attempt counter. The caller
+     *         must have an active registration; an abandoned wallet must `register()`
+     *         again and reverts with {WalletAbandoned}.
      *         Emits {Deposited} and {ActivityPinged}.
      */
-    function deposit() external payable onlyRegistered nonReentrant {
+    function deposit() external payable onlyActive nonReentrant {
         if (msg.value == 0) revert AeternumVault__InvalidAmount();
 
         s_configs[msg.sender].balance += msg.value;
         s_configs[msg.sender].lastActivity = block.timestamp;
+        s_configs[msg.sender].failedRecoveryAttempts = 0;
 
         emit Deposited(msg.sender, msg.value);
         emit ActivityPinged(msg.sender, block.timestamp);
@@ -206,8 +226,11 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
 
     /**
      * @notice Withdraw the entire vault balance.
-     * @dev    Does NOT cancel the recovery config. The user remains registered and
-     *         can deposit again later. To fully deregister, use `cancelRecovery()`.
+     * @dev    Does NOT cancel the recovery config. An active user remains registered
+     *         and can deposit again later. To fully deregister, use `cancelRecovery()`.
+     *         An abandoned user can also withdraw here, but cannot deposit again
+     *         without calling `register()`.
+     *         On an active vault this also resets the failed-attempt counter.
      *         Emits {Withdrawn} and {ActivityPinged}.
      */
     function withdrawAll() external onlyRegistered nonReentrant {
@@ -219,6 +242,8 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
         // Effects
         config.balance = 0;
         config.lastActivity = block.timestamp;
+        // An abandoned vault keeps its final attempt count.
+        if (config.isActive) config.failedRecoveryAttempts = 0;
 
         emit Withdrawn(msg.sender, amount);
         emit ActivityPinged(msg.sender, block.timestamp);
@@ -232,7 +257,8 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
      * @notice Send ETH from the vault to any external address.
      * @dev    Allows the vault to behave like a regular wallet — the user can send
      *         funds to any recipient directly from escrow.
-     *         Resets the inactivity timer (proves liveness).
+     *         Resets the inactivity timer (proves liveness). On an active vault it
+     *         also resets the failed-attempt counter.
      *         Uses CEI: balance updated before the external ETH transfer.
      *         Emits {Sent} and {ActivityPinged}.
      *
@@ -249,6 +275,8 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
         // Effects (before external call — CEI)
         config.balance -= amount;
         config.lastActivity = block.timestamp;
+        // An abandoned vault keeps its final attempt count.
+        if (config.isActive) config.failedRecoveryAttempts = 0;
 
         emit Sent(msg.sender, to, amount);
         emit ActivityPinged(msg.sender, block.timestamp);
@@ -262,22 +290,28 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
      * @notice Reset the inactivity timer without moving any funds.
      * @dev    The cheapest way to signal liveness. The Aeternum Labs watcher
      *         service alerts users before their inactivity period elapses.
+     *         Also resets the failed-attempt counter. Reverts with {WalletAbandoned}
+     *         for an abandoned wallet, which must `register()` again.
      *         Emits {ActivityPinged}.
      */
-    function ping() external onlyRegistered {
+    function ping() external onlyActive {
         s_configs[msg.sender].lastActivity = block.timestamp;
+        s_configs[msg.sender].failedRecoveryAttempts = 0;
         emit ActivityPinged(msg.sender, block.timestamp);
     }
 
     /**
      * @notice Change the backup address to which funds will be recovered.
-     * @dev    Resets the inactivity timer as a side-effect (proves liveness).
+     * @dev    Resets the inactivity timer as a side-effect (proves liveness) and the
+     *         failed-attempt counter, so a new backup starts with a clean count.
+     *         Reverts with {WalletAbandoned} for an abandoned wallet, which must
+     *         `register()` again.
      *         Emits {BackupAddressUpdated} and {ActivityPinged}.
      *
      * @param newBackupAddress New destination. Must not be zero, the caller's own
      *                         address, or an abandoned backup address.
      */
-    function updateBackupAddress(address newBackupAddress) external onlyRegistered {
+    function updateBackupAddress(address newBackupAddress) external onlyActive {
         if (newBackupAddress == address(0) || newBackupAddress == msg.sender) {
             revert AeternumVault__InvalidBackupAddress();
         }
@@ -287,6 +321,7 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
 
         s_configs[msg.sender].backupAddress = newBackupAddress;
         s_configs[msg.sender].lastActivity = block.timestamp;
+        s_configs[msg.sender].failedRecoveryAttempts = 0;
 
         emit BackupAddressUpdated(msg.sender, newBackupAddress);
         emit ActivityPinged(msg.sender, block.timestamp);
@@ -295,12 +330,14 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
     /**
      * @notice Change the inactivity period.
      * @dev    The new period must remain within MIN_INACTIVITY_PERIOD and
-     *         MAX_INACTIVITY_PERIOD. Resets the inactivity timer.
+     *         MAX_INACTIVITY_PERIOD. Resets the inactivity timer and the
+     *         failed-attempt counter. Reverts with {WalletAbandoned} for an
+     *         abandoned wallet, which must `register()` again.
      *         Emits {InactivityPeriodUpdated} and {ActivityPinged}.
      *
      * @param newPeriod New inactivity period in seconds.
      */
-    function updateInactivityPeriod(uint256 newPeriod) external onlyRegistered {
+    function updateInactivityPeriod(uint256 newPeriod) external onlyActive {
         if (newPeriod < MIN_INACTIVITY_PERIOD || newPeriod > MAX_INACTIVITY_PERIOD) {
             revert AeternumVault__InvalidInactivityPeriod();
         }
@@ -308,6 +345,7 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
         RecoveryConfig storage config = s_configs[msg.sender];
         config.inactivityPeriod = newPeriod;
         config.lastActivity = block.timestamp;
+        config.failedRecoveryAttempts = 0;
 
         emit InactivityPeriodUpdated(msg.sender, newPeriod);
         emit ActivityPinged(msg.sender, block.timestamp);
@@ -316,7 +354,8 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
     /**
      * @notice Cancel recovery and withdraw all escrowed ETH in one transaction.
      * @dev    Permanently removes the caller from monitoring. Re-registration
-     *         after cancellation is allowed.
+     *         after cancellation is allowed. Also clears the abandoned flag, so a
+     *         cancelled wallet is fully unregistered whether or not it was abandoned.
      *         Uses CEI: deregistration and balance zeroing occur before the ETH
      *         transfer.
      *         Emits {RecoveryCancelled}.
@@ -328,6 +367,7 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
         // Effects
         config.balance = 0;
         config.isActive = false;
+        config.isAbandoned = false;
         _removeFromRegistry(msg.sender);
 
         emit RecoveryCancelled(msg.sender, refundAmount);
@@ -531,6 +571,11 @@ contract AeternumVault is IAeternumVault, ReentrancyGuard {
      *             removed from monitoring, and {RecoveryAbandoned} is emitted.
      *           • The wallet's balance remains accessible via withdrawAll() or send(),
      *             but re-registration with the same backup address is blocked forever.
+     *           • An abandoned wallet is not monitored until its owner calls
+     *             `register()`; deposit, ping and config updates revert.
+     *           • The attempt counter is reset by any owner activity on an active
+     *             vault (ping, deposit, withdrawAll, send, config updates), so only
+     *             consecutive failures with no owner activity in between count.
      *
      *         Slither reentrancy-eth: acknowledged.
      *           On a failed transfer, config.balance, config.isActive, config.isAbandoned,
