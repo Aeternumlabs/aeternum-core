@@ -223,7 +223,7 @@ forge test -vv
 forge test --gas-report
 
 # Specific test
-forge test --match-test test_triggerRecovery_executesRecovery -vvvv
+forge test --match-test <test_name> -vvvv
 
 # Fuzz tests only
 forge test --match-test testFuzz -vv
