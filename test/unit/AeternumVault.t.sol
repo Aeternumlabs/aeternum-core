@@ -8,6 +8,7 @@ import {IAeternumVault} from "../../src/interfaces/IAeternumVault.sol";
 import {ReentrantAttacker} from "../mocks/ReentrantAttacker.sol";
 import {RejectingReceiver} from "../mocks/RejectingReceiver.sol";
 import {RejectingCallerMock} from "../mocks/RejectingCallerMock.sol";
+import {ToggleableReceiver} from "../mocks/ToggleableReceiver.sol";
 
 /**
  * @title  AeternumVaultTest
@@ -24,6 +25,9 @@ import {RejectingCallerMock} from "../mocks/RejectingCallerMock.sol";
  *           • triggerRecovery — silent return paths (pre-condition misses)
  *           • triggerRecovery — permissionless caller set & race conditions
  *           • triggerRecovery — failure handling & abandonment retry cycle
+ *           • Re-registration after abandonment
+ *           • Abandoned wallets — restricted operations
+ *           • Failed-attempt counter reset on owner activity
  *           • getTriggerableVaultsBatch — all branching paths
  *           • Stale data safety
  *           • Security (reentrancy, CEI double-spend prevention)
@@ -75,6 +79,13 @@ contract AeternumVaultTest is StdInvariant, Test {
         deal(carol, STARTING_BALANCE);
 
         targetContract(address(rm));
+
+        // The vault can never be its own msg.sender: it only makes empty-calldata value calls,
+        // which hit `receive()` and revert. If the invariant fuzzer is allowed to send from the
+        // vault's own address, `deposit{value: n}()` moves ETH from the vault to itself (net zero)
+        // while still crediting a balance, and `invariant_contractBalanceCoverAllUserFunds` fails
+        // on a state that is unreachable on-chain.
+        excludeSender(address(rm));
     }
 
     /// --- HELPERS ---
@@ -129,6 +140,39 @@ contract AeternumVaultTest is StdInvariant, Test {
             _warpPastInactivity(wallet);
             rm.triggerRecovery(wallet);
         }
+    }
+
+    /// @dev Registers alice with 1 ETH against a backup that rejects ETH, then abandons her.
+    function _abandonAlice() internal returns (RejectingReceiver badBackup) {
+        badBackup = new RejectingReceiver();
+        vm.prank(alice);
+        rm.register{value: DEPOSIT_1_ETH}(address(badBackup), INACTIVITY_PERIOD);
+
+        _reachAbandonment(alice);
+
+        assertTrue(rm.getRecoveryConfig(alice).isAbandoned);
+        assertFalse(rm.getRecoveryConfig(alice).isActive);
+    }
+
+    /**
+     * @dev Registers alice with 1 ETH against a backup that rejects ETH and fails recovery
+     *      MAX_RECOVERY_ATTEMPTS - 1 times: still active, one retry away from abandonment.
+     */
+    function _aliceWithOneRetryLeft() internal {
+        RejectingReceiver badBackup = new RejectingReceiver();
+        vm.prank(alice);
+        rm.register{value: DEPOSIT_1_ETH}(address(badBackup), INACTIVITY_PERIOD);
+
+        uint8 failures = rm.MAX_RECOVERY_ATTEMPTS() - 1;
+        for (uint8 i = 0; i < failures; i++) {
+            _warpPastInactivity(alice);
+            rm.triggerRecovery(alice);
+        }
+
+        IAeternumVault.RecoveryConfig memory cfg = rm.getRecoveryConfig(alice);
+        assertEq(cfg.failedRecoveryAttempts, failures);
+        assertTrue(cfg.isActive);
+        assertFalse(cfg.isAbandoned);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -557,6 +601,14 @@ contract AeternumVaultTest is StdInvariant, Test {
         rm.updateBackupAddress(address(badBackup));
     }
 
+    function test_updateBackupAddress_revertsIfNotRegistered() public {
+        address newBackup = makeAddr("newBackup");
+
+        vm.expectRevert(IAeternumVault.AeternumVault__NotRegistered.selector);
+        vm.prank(alice);
+        rm.updateBackupAddress(newBackup);
+    }
+
     function test_updateInactivityPeriod_success() public {
         _registerAlice();
 
@@ -589,6 +641,12 @@ contract AeternumVaultTest is StdInvariant, Test {
         rm.updateInactivityPeriod(400 days);
 
         assertEq(rm.getRecoveryConfig(alice).lastActivity, block.timestamp);
+    }
+
+    function test_updateInactivityPeriod_revertsIfNotRegistered() public {
+        vm.expectRevert(IAeternumVault.AeternumVault__NotRegistered.selector);
+        vm.prank(alice);
+        rm.updateInactivityPeriod(INACTIVITY_PERIOD);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -666,6 +724,7 @@ contract AeternumVaultTest is StdInvariant, Test {
         // Abandoned wallets: isActive=false, balance preserved, registry cleared.
         // cancelRecovery still succeeds via the isAbandoned branch of onlyRegistered.
         // _removeFromRegistry hits indexPlusOne==0 (already removed) and early-returns.
+        // cancelRecovery also clears isAbandoned, so the wallet ends up fully unregistered.
         RejectingReceiver badBackup = new RejectingReceiver();
         vm.prank(alice);
         rm.register{value: DEPOSIT_1_ETH}(address(badBackup), INACTIVITY_PERIOD);
@@ -684,6 +743,25 @@ contract AeternumVaultTest is StdInvariant, Test {
         assertEq(alice.balance, aliceBalanceBefore + DEPOSIT_1_ETH);
         assertEq(rm.getRecoveryConfig(alice).balance, 0);
         assertEq(rm.getTotalRegistered(), 0);
+        assertFalse(rm.getRecoveryConfig(alice).isActive);
+        assertFalse(rm.getRecoveryConfig(alice).isAbandoned);
+    }
+
+    function test_cancelRecovery_onAbandonedWallet_leavesNothingOperable() public {
+        _abandonAlice();
+
+        vm.prank(alice);
+        rm.cancelRecovery();
+
+        // Fully unregistered: every owner function reports NotRegistered, not WalletAbandoned.
+        vm.startPrank(alice);
+        vm.expectRevert(IAeternumVault.AeternumVault__NotRegistered.selector);
+        rm.deposit{value: DEPOSIT_1_ETH}();
+        vm.expectRevert(IAeternumVault.AeternumVault__NotRegistered.selector);
+        rm.withdrawAll();
+        vm.expectRevert(IAeternumVault.AeternumVault__NotRegistered.selector);
+        rm.cancelRecovery();
+        vm.stopPrank();
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1105,6 +1183,261 @@ contract AeternumVaultTest is StdInvariant, Test {
         );
     }
 
+    function test_reregister_afterAbandonment_resetsCounterAndRestoresMonitoring() public {
+        _abandonAlice();
+        assertEq(rm.getRecoveryConfig(alice).failedRecoveryAttempts, rm.MAX_RECOVERY_ATTEMPTS());
+        uint256 registeredBefore = rm.getTotalRegistered();
+
+        // No msg.value: the 1 ETH left in the abandoned vault is carried forward.
+        vm.prank(alice);
+        rm.register(aliceBackup, INACTIVITY_PERIOD);
+
+        IAeternumVault.RecoveryConfig memory cfg = rm.getRecoveryConfig(alice);
+        assertTrue(cfg.isActive);
+        assertFalse(cfg.isAbandoned);
+        assertEq(cfg.failedRecoveryAttempts, 0);
+        assertEq(cfg.balance, DEPOSIT_1_ETH);
+        assertEq(rm.getTotalRegistered(), registeredBefore + 1);
+
+        // Monitored again: inactivity pays the new backup.
+        _warpPastInactivity(alice);
+        assertTrue(rm.isRecoveryDue(alice));
+        rm.triggerRecovery(alice);
+        assertEq(aliceBackup.balance, DEPOSIT_1_ETH);
+    }
+
+    function test_reregister_afterAbandonment_revertsIfSameBackup() public {
+        RejectingReceiver badBackup = _abandonAlice();
+        address badBackupAddr = address(badBackup);
+
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        vm.prank(alice);
+        rm.register(badBackupAddr, INACTIVITY_PERIOD);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // SECTION 12c — ABANDONED WALLET: RESTRICTED OPERATIONS
+    //
+    // An abandoned wallet is no longer monitored (isActive == false, not in the
+    // registry). Owner calls that would only *look* like protection — deposit,
+    // ping, backup/period updates — revert with WalletAbandoned instead of
+    // silently succeeding. Getting funds out (withdrawAll, send, cancelRecovery)
+    // keeps working, and register() is the only way back into monitoring.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    function test_deposit_revertsIfWalletAbandoned() public {
+        _abandonAlice();
+
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        vm.prank(alice);
+        rm.deposit{value: DEPOSIT_1_ETH}();
+    }
+
+    function test_ping_revertsIfWalletAbandoned() public {
+        _abandonAlice();
+
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        vm.prank(alice);
+        rm.ping();
+    }
+
+    function test_updateBackupAddress_revertsIfWalletAbandoned() public {
+        _abandonAlice();
+        address newBackup = makeAddr("newBackup");
+
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        vm.prank(alice);
+        rm.updateBackupAddress(newBackup);
+    }
+
+    function test_updateInactivityPeriod_revertsIfWalletAbandoned() public {
+        _abandonAlice();
+
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        vm.prank(alice);
+        rm.updateInactivityPeriod(INACTIVITY_PERIOD);
+    }
+
+    function test_abandonedWallet_revertedCalls_leaveStateUntouched() public {
+        RejectingReceiver badBackup = _abandonAlice();
+        address newBackup = makeAddr("newBackup");
+        IAeternumVault.RecoveryConfig memory beforeCfg = rm.getRecoveryConfig(alice);
+
+        vm.startPrank(alice);
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        rm.deposit{value: DEPOSIT_1_ETH}();
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        rm.ping();
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        rm.updateBackupAddress(newBackup);
+        vm.expectRevert(IAeternumVault.AeternumVault__WalletAbandoned.selector);
+        rm.updateInactivityPeriod(INACTIVITY_PERIOD);
+        vm.stopPrank();
+
+        IAeternumVault.RecoveryConfig memory afterCfg = rm.getRecoveryConfig(alice);
+        assertEq(afterCfg.backupAddress, address(badBackup));
+        assertEq(afterCfg.backupAddress, beforeCfg.backupAddress);
+        assertEq(afterCfg.inactivityPeriod, beforeCfg.inactivityPeriod);
+        assertEq(afterCfg.lastActivity, beforeCfg.lastActivity);
+        assertEq(afterCfg.balance, beforeCfg.balance);
+        assertEq(afterCfg.failedRecoveryAttempts, beforeCfg.failedRecoveryAttempts);
+        assertTrue(afterCfg.isAbandoned);
+        assertFalse(afterCfg.isActive);
+    }
+
+    function test_withdrawAll_onAbandonedWallet_stillWorks() public {
+        _abandonAlice();
+        uint256 aliceBefore = alice.balance;
+
+        vm.prank(alice);
+        rm.withdrawAll();
+
+        IAeternumVault.RecoveryConfig memory cfg = rm.getRecoveryConfig(alice);
+        assertEq(alice.balance, aliceBefore + DEPOSIT_1_ETH);
+        assertEq(cfg.balance, 0);
+        assertTrue(cfg.isAbandoned);
+        assertFalse(cfg.isActive);
+        // An abandoned wallet keeps its final attempt count.
+        assertEq(cfg.failedRecoveryAttempts, rm.MAX_RECOVERY_ATTEMPTS());
+        assertEq(rm.getTotalRegistered(), 0);
+    }
+
+    function test_send_onAbandonedWallet_stillWorks() public {
+        _abandonAlice();
+        address recipient = makeAddr("recipient");
+
+        vm.prank(alice);
+        rm.send(recipient, 0.4 ether);
+
+        IAeternumVault.RecoveryConfig memory cfg = rm.getRecoveryConfig(alice);
+        assertEq(recipient.balance, 0.4 ether);
+        assertEq(cfg.balance, DEPOSIT_1_ETH - 0.4 ether);
+        assertTrue(cfg.isAbandoned);
+        assertFalse(cfg.isActive);
+        assertEq(cfg.failedRecoveryAttempts, rm.MAX_RECOVERY_ATTEMPTS());
+        assertEq(rm.getTotalRegistered(), 0);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // SECTION 12d — FAILED-ATTEMPT COUNTER: RESET ON OWNER ACTIVITY
+    //
+    // failedRecoveryAttempts counts failures with no owner activity in between.
+    // Any owner activity on an active vault resets it, so a returning owner who
+    // switches to a fresh backup is not one rejection away from abandonment (and
+    // from blacklisting that backup for every user).
+    // ─────────────────────────────────────────────────────────────────────────
+
+    function test_ping_resetsFailedAttempts() public {
+        _aliceWithOneRetryLeft();
+
+        vm.prank(alice);
+        rm.ping();
+
+        assertEq(rm.getRecoveryConfig(alice).failedRecoveryAttempts, 0);
+    }
+
+    function test_deposit_resetsFailedAttempts() public {
+        _aliceWithOneRetryLeft();
+
+        vm.prank(alice);
+        rm.deposit{value: 0.5 ether}();
+
+        assertEq(rm.getRecoveryConfig(alice).failedRecoveryAttempts, 0);
+    }
+
+    function test_updateBackupAddress_resetsFailedAttempts() public {
+        _aliceWithOneRetryLeft();
+        address newBackup = makeAddr("newBackup");
+
+        vm.prank(alice);
+        rm.updateBackupAddress(newBackup);
+
+        assertEq(rm.getRecoveryConfig(alice).failedRecoveryAttempts, 0);
+    }
+
+    function test_updateInactivityPeriod_resetsFailedAttempts() public {
+        _aliceWithOneRetryLeft();
+
+        vm.prank(alice);
+        rm.updateInactivityPeriod(400 days);
+
+        assertEq(rm.getRecoveryConfig(alice).failedRecoveryAttempts, 0);
+    }
+
+    function test_withdrawAll_resetsFailedAttempts_onActiveWallet() public {
+        _aliceWithOneRetryLeft();
+
+        vm.prank(alice);
+        rm.withdrawAll();
+
+        IAeternumVault.RecoveryConfig memory cfg = rm.getRecoveryConfig(alice);
+        assertEq(cfg.failedRecoveryAttempts, 0);
+        assertTrue(cfg.isActive);
+    }
+
+    function test_send_resetsFailedAttempts_onActiveWallet() public {
+        _aliceWithOneRetryLeft();
+        address recipient = makeAddr("recipient");
+
+        vm.prank(alice);
+        rm.send(recipient, 0.5 ether);
+
+        IAeternumVault.RecoveryConfig memory cfg = rm.getRecoveryConfig(alice);
+        assertEq(cfg.failedRecoveryAttempts, 0);
+        assertTrue(cfg.isActive);
+    }
+
+    function test_triggerRecovery_ownerActivityBetweenFailures_breaksTheStreak() public {
+        _aliceWithOneRetryLeft();
+
+        vm.prank(alice);
+        rm.ping();
+
+        // Another MAX_RECOVERY_ATTEMPTS - 1 failures after the ping: still not abandoned.
+        uint8 failures = rm.MAX_RECOVERY_ATTEMPTS() - 1;
+        for (uint8 i = 0; i < failures; i++) {
+            _warpPastInactivity(alice);
+            rm.triggerRecovery(alice);
+        }
+
+        IAeternumVault.RecoveryConfig memory cfg = rm.getRecoveryConfig(alice);
+        assertEq(cfg.failedRecoveryAttempts, failures);
+        assertTrue(cfg.isActive);
+        assertFalse(cfg.isAbandoned);
+    }
+
+    /// @dev Regression for the original report: after the owner returns and switches to a fresh
+    ///      backup, a single rejection by that backup must not abandon the vault or blacklist it.
+    function test_ownerReturn_newBackup_notBlacklistedAfterSingleFailure() public {
+        _aliceWithOneRetryLeft();
+        ToggleableReceiver newBackup = new ToggleableReceiver();
+
+        vm.startPrank(alice);
+        rm.ping();
+        rm.updateBackupAddress(address(newBackup));
+        vm.stopPrank();
+        assertEq(rm.getRecoveryConfig(alice).failedRecoveryAttempts, 0);
+
+        // The new backup rejects once (temporary state).
+        newBackup.setRejecting(true);
+        _warpPastInactivity(alice);
+        rm.triggerRecovery(alice);
+
+        IAeternumVault.RecoveryConfig memory cfg = rm.getRecoveryConfig(alice);
+        assertFalse(cfg.isAbandoned);
+        assertTrue(cfg.isActive);
+        assertEq(cfg.failedRecoveryAttempts, 1);
+        assertFalse(rm.isBackupAbandoned(address(newBackup)));
+
+        // It works again: other users can name it, and the vault pays it on the next trigger.
+        newBackup.setRejecting(false);
+        vm.prank(bob);
+        rm.register{value: DEPOSIT_1_ETH}(address(newBackup), INACTIVITY_PERIOD);
+
+        rm.triggerRecovery(alice);
+        assertEq(address(newBackup).balance, DEPOSIT_1_ETH);
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // SECTION 13 — getTriggerableVaultsBatch: VIEW FUNCTION
     //
@@ -1482,6 +1815,10 @@ contract AeternumVaultTest is StdInvariant, Test {
         // Confirm the attack path was actually reached — this is what separates
         // a real reentrancy test from just a CEI verification.
         assertGt(attacker.reentrancyAttempts(), 0);
+        // CEI alone makes the reentrant calls harmless, so also assert the guard itself fired:
+        // triggerRecovery never reverts on its own, and register is called with valid arguments.
+        assertTrue(attacker.triggerRecoveryReverted(), "triggerRecovery re-entry must revert (nonReentrant)");
+        assertTrue(attacker.registerReverted(), "register re-entry must revert (nonReentrant)");
     }
 
     function test_reentrancy_balanceZeroedBeforeExternalCall_CEI() public {
@@ -1636,6 +1973,8 @@ contract AeternumVaultTest is StdInvariant, Test {
      * @notice Contract ETH balance must always be ≥ sum of all user vault balances.
      * @dev    With no protocol fee, contract balance should equal the exact sum.
      *         A violation means user funds have been lost, stolen, or double-spent.
+     *         The vault's own address is excluded as a fuzz sender in setUp (it can
+     *         never be msg.sender on-chain).
      */
     function invariant_contractBalanceCoverAllUserFunds() public view {
         uint256 total = rm.getTotalRegistered();
@@ -1673,7 +2012,7 @@ contract AeternumVaultTest is StdInvariant, Test {
         address[] memory wallets = rm.getRegisteredWallets(0, total);
 
         for (uint256 i = 0; i < wallets.length; i++) {
-            assertFalse(rm.getRecoveryConfig(wallets[i]).isAbandoned, "Abandoned wallet found in active registry");
+            assertFalse(rm.getRecoveryConfig(wallets[i]).isAbandoned, "Abandoned wallet found in registry");
         }
     }
 }
