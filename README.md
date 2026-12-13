@@ -69,7 +69,8 @@ aeternum-core/
 │   └── mocks/
 │       ├── ReentrantAttacker.sol                  ← Reentrancy security test helper
 │       ├── RejectingReceiver.sol                  ← Failed recovery simulation helper
-│       └── RejectingCallerMock.sol                ← Transfer failure simulation (withdrawAll/cancel)
+│       ├── RejectingCallerMock.sol                ← Transfer failure simulation (withdrawAll/cancel)
+│       └── ToggleableReceiver.sol                 ← Backup that rejects ETH until switched off (retry and blacklist tests)
 │
 ├── script/
 │   ├── Deploy.s.sol                               ← Deployment script with post-deploy checks
@@ -111,7 +112,7 @@ The user calls `register()` with a backup address and inactivity period. ETH dep
 
 **2. Use the vault**
 
-The vault behaves like a normal wallet. Users can `deposit()` ETH, `send()` ETH to any address, `withdrawAll()` back to themselves, and update their recovery configuration at any time. Every interaction resets the inactivity timer — proving liveness to the contract.
+The vault behaves like a normal wallet. Users can `deposit()` ETH, `send()` ETH to any address, `withdrawAll()` back to themselves, and update their recovery configuration at any time. Every interaction resets the inactivity timer and the failed-recovery counter — proving liveness to the contract.
 
 **3. Stay active**
 
@@ -123,11 +124,13 @@ When a wallet's inactivity period has elapsed and its balance is non-zero, any e
 
 **5. Failed recovery**
 
-If a backup address cannot receive ETH (e.g. a contract that rejects transfers), the failure is counted. After `MAX_RECOVERY_ATTEMPTS` consecutive failures, the vault is deregistered and the balance remains fully accessible — the user can still `send()` or `withdrawAll()` at any time, and can re-register with a new backup address.
+If a backup address cannot receive ETH (e.g. a contract that rejects transfers), the failure is counted. While the vault is active, any owner activity (`ping`, `deposit`, `send`, `withdrawAll`, or a config update) resets the count, so only consecutive failures with no owner activity in between add up. After `MAX_RECOVERY_ATTEMPTS` consecutive failures the vault is abandoned: it is no longer monitored, and the failing backup address is blocked for every user.
+
+The balance of an abandoned vault stays fully accessible — the owner can still `send()`, `withdrawAll()` or `cancelRecovery()` at any time. `deposit()`, `ping()` and config updates revert with `WalletAbandoned`, because they cannot restore monitoring. To resume protection, the owner calls `register()` with a new backup address; any balance left in the vault is carried forward.
 
 **6. Cancel anytime**
 
-Users can call `cancelRecovery()` at any time to withdraw their full balance and deregister from monitoring in a single transaction.
+Users can call `cancelRecovery()` at any time — including after abandonment — to withdraw their full balance and deregister from monitoring in a single transaction.
 
 ## Immutable Variables
 
@@ -135,7 +138,7 @@ Users can call `cancelRecovery()` at any time to withdraw their full balance and
 |---|---|---|
 | `MIN_INACTIVITY_PERIOD` | 180 days (5 minutes for testnet) | Minimum inactivity period users are allowed to configure |
 | `MAX_INACTIVITY_PERIOD` | 3650 days | Maximum allowed inactivity period to prevent permanent fund lockup |
-| `MAX_RECOVERY_ATTEMPTS` | 3 | Consecutive failed recovery attempts before a vault is permanently abandoned |
+| `MAX_RECOVERY_ATTEMPTS` | 3 | Consecutive failed recovery attempts (with no owner activity in between) before a vault is abandoned |
 
 ## Dependencies
 
@@ -262,6 +265,8 @@ echidna test/invariant/AeternumVaultEchidna.sol \
   --config echidna.config.yml
 ```
 
+The harness acts through three actor contracts that it deploys and funds itself, so `balanceContract` (funds the harness) and `maxTimeDelay` (at least `MIN_INACTIVITY_PERIOD`, 180 days) in `echidna.config.yml` must stay set. Without them no vault call has ETH to send and recovery is rarely due.
+
 ### Deployment
 
 ```bash
@@ -312,17 +317,17 @@ After deploying the contract:
 ### Design Principles
 
 - **Checks-Effects-Interactions (CEI)** enforced on all ETH-transferring paths
-- **ReentrancyGuard** applied as a secondary defence layer on all state-changing functions
+- **ReentrancyGuard** applied as a secondary defence layer on every function that receives or sends ETH (`register`, `deposit`, `withdrawAll`, `send`, `cancelRecovery`, `triggerRecovery`). `ping` and the two config updates move no ETH and only touch the caller's own configuration
 - **No admin backdoors** — the contract contains no owner or privileged roles capable of pausing recovery, redirecting funds, or accessing user balances
 - **Permissionless entry point safety** — `triggerRecovery(wallet)` delegates entirely to `_executeRecovery`, which re-validates all conditions from storage before acting. The caller supplies only a wallet address — they cannot redirect funds, force early recovery, or cause double-spend regardless of who they are
 - **O(1) registry removal** — swap-and-pop with 1-indexed mappings prevents array corruption across any sequence of removals, whether from separate transactions, multiple `triggerRecovery` calls batched into a single transaction, or several keepers acting independently
-- **Failed recovery handling** — after `MAX_RECOVERY_ATTEMPTS` consecutive failures, the vault is permanently abandoned and the balance remains self-claimable via `withdrawAll()` or `send()`
+- **Failed recovery handling** — after `MAX_RECOVERY_ATTEMPTS` consecutive failures (with no owner activity in between), the vault is abandoned and the failing backup address is permanently blocked. The balance remains self-claimable via `withdrawAll()`, `send()` or `cancelRecovery()`; deposits, pings and config updates revert on an abandoned vault, and `register()` with a new backup address restores monitoring
 - **Direct ETH transfer rejection** — `receive()` explicitly reverts, preventing accidental ETH loss
 
 ### Known Considerations
 
 - `block.timestamp` is used for inactivity comparisons. Validator manipulation is bounded to ~12 seconds — negligible for inactivity periods measured in days and months.
-- The external ETH transfer in `_executeRecovery` is acknowledged (Slither: reentrancy-eth). Exploitation is prevented by `nonReentrant` on `triggerRecovery`, balance zeroing before the call (CEI), and permanent abandonment after `MAX_RECOVERY_ATTEMPTS` consecutive failures — eliminating the retry loop entirely.
+- The external ETH transfer in `_executeRecovery` is acknowledged (Slither: reentrancy-eth). Exploitation is prevented by `nonReentrant` on `triggerRecovery`, balance zeroing before the call (CEI), and abandonment after `MAX_RECOVERY_ATTEMPTS` consecutive failures — eliminating the retry loop entirely.
 
 ## Audit
 
