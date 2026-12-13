@@ -14,7 +14,19 @@ corpusDir: "echidna-corpus"
 # ── Coverage ────────────────────────────────────────────────────────────────
 coverage: true
 
+# ── Funding ─────────────────────────────────────────────────────────────────
+# The harness is deployed with this balance (its constructor is payable) and uses it to fund
+# the three actor contracts (100 ETH each) that act as vault users. The default is 0, which
+# leaves every register/deposit with nothing to send.
+balanceContract: 1000000000000000000000   # 1000 ETH
+
+# ── Time ────────────────────────────────────────────────────────────────────
+# MIN_INACTIVITY_PERIOD is 180 days. With the default delay (about a week) recovery only
+# becomes due after ~26 maximal delays in one sequence; this lets a single delay do it.
+maxTimeDelay: 15552000   # 180 days
+
 # ── Sender addresses ────────────────────────────────────────────────────────
+# These call the harness, not the vault. The vault sees the actor contracts as msg.sender.
 sender:
   - "0x1000000000000000000000000000000000000000"
   - "0x2000000000000000000000000000000000000000"
