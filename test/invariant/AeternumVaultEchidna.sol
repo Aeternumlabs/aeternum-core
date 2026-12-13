@@ -168,9 +168,12 @@ contract AeternumVaultEchidna {
      * @dev Checks run after an owner-activity call (deposit, ping, updates, withdrawAll, send).
      *      `mustRevertIfAbandoned` is true for calls that cannot restore monitoring.
      */
-    function _checkOwnerCall(address actor, IAeternumVault.RecoveryConfig memory pre, bool ok, bool mustRevertIfAbandoned)
-        internal
-    {
+    function _checkOwnerCall(
+        address actor,
+        IAeternumVault.RecoveryConfig memory pre,
+        bool ok,
+        bool mustRevertIfAbandoned
+    ) internal {
         if (!ok) return;
         IAeternumVault.RecoveryConfig memory post = _cfg(actor);
 
@@ -193,9 +196,7 @@ contract AeternumVaultEchidna {
         EchidnaActor a = _actor(actorSeed);
         uint256 period = _period(periodSeed);
         uint256 value = valueSeed % 2 ether;
-        a.exec(
-            address(vault), value, abi.encodeCall(IAeternumVault.register, (_backup(backupSeed), period))
-        );
+        a.exec(address(vault), value, abi.encodeCall(IAeternumVault.register, (_backup(backupSeed), period)));
     }
 
     function action_deposit(uint8 actorSeed, uint256 amountSeed) external {
@@ -210,7 +211,9 @@ contract AeternumVaultEchidna {
         IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
         uint256 amount = pre.balance == 0 ? 1 : _bound(amountSeed, 1, pre.balance);
         // Recipient: a sink, another actor, or a backup contract that may reject ETH.
-        address to = recipientSeed % 3 == 0 ? SINK : recipientSeed % 3 == 1 ? address(_actor(recipientSeed)) : _backup(recipientSeed);
+        address to = recipientSeed % 3 == 0
+            ? SINK
+            : recipientSeed % 3 == 1 ? address(_actor(recipientSeed)) : _backup(recipientSeed);
         bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.send, (to, amount)));
         _checkOwnerCall(address(a), pre, ok, false);
     }
@@ -232,9 +235,7 @@ contract AeternumVaultEchidna {
     function action_updateBackupAddress(uint8 actorSeed, uint8 backupSeed) external {
         EchidnaActor a = _actor(actorSeed);
         IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
-        bool ok = a.exec(
-            address(vault), 0, abi.encodeCall(IAeternumVault.updateBackupAddress, (_backup(backupSeed)))
-        );
+        bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.updateBackupAddress, (_backup(backupSeed))));
         _checkOwnerCall(address(a), pre, ok, true);
     }
 
