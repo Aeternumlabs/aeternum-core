@@ -196,7 +196,7 @@ cd aeternum-core
 ### 2. Install dependencies
 
 ```bash
-forge install
+git submodule update --init --recursive
 ```
 
 ### 3. Set environment variables
