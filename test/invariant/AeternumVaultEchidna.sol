@@ -5,414 +5,372 @@ import {AeternumVault} from "../../src/AeternumVault.sol";
 import {IAeternumVault} from "../../src/interfaces/IAeternumVault.sol";
 
 /**
+ * @notice Vault user. Echidna can only call the harness, so every vault call that must come from a
+ *         user is forwarded through one of these. The vault then sees `msg.sender == address(actor)`.
+ */
+contract EchidnaActor {
+    address internal immutable controller;
+
+    constructor() payable {
+        controller = msg.sender;
+    }
+
+    function exec(address target, uint256 value, bytes calldata data) external returns (bool ok) {
+        require(msg.sender == controller, "controller only");
+        (ok,) = target.call{value: value}(data);
+    }
+
+    receive() external payable {}
+}
+
+/**
+ * @notice Backup / recipient that rejects ETH while `rejecting` is true, so the recovery failure,
+ *         retry and abandonment paths are reachable.
+ */
+contract EchidnaBackup {
+    address internal immutable controller;
+    bool public rejecting;
+
+    constructor(bool rejecting_) {
+        controller = msg.sender;
+        rejecting = rejecting_;
+    }
+
+    function setRejecting(bool rejecting_) external {
+        require(msg.sender == controller, "controller only");
+        rejecting = rejecting_;
+    }
+
+    receive() external payable {
+        require(!rejecting, "rejecting");
+    }
+}
+
+/**
  * @title  AeternumVaultEchidna
  * @author Ndubuisi Ugwuja
  * @notice Echidna property-based fuzz test suite for AeternumVault — Phase 1.
  *
  * @dev    HOW THIS WORKS
  *         ─────────────────────────────────────────────────────────────────────
- *         Echidna generates random sequences of function calls and checks that
- *         all `echidna_*` functions always return `true`. If any returns `false`,
- *         Echidna found a property violation and shrinks the sequence to the
- *         minimal reproducing case.
+ *         Echidna calls `action_*` in random order and checks that every `echidna_*`
+ *         returns true after each call.
  *
- *         PROPERTIES TESTED
+ *         WHAT MAKES IT REACH THE CONTRACT
  *         ─────────────────────────────────────────────────────────────────────
- *         1.  Contract ETH balance always covers sum of all user vault balances
- *         2.  Every wallet in registry has isActive == true
- *         3.  No wallet in registry has isAbandoned == true
- *         4.  Registry length always matches actual registered count
- *         5.  A wallet cannot be both active and abandoned simultaneously
- *         6.  A registered wallet always has a non-zero, non-self backup address
- *         7.  Every registered wallet's inactivity period >= MIN_INACTIVITY_PERIOD
- *         8.  A wallet with zero balance is never flagged as recovery due
- *         9.  Inactivity period never exceeds MAX_INACTIVITY_PERIOD
- *         10. Failed recovery attempts never exceed MAX_RECOVERY_ATTEMPTS
- *         11. Abandoned wallets are never present in the registry
- *         12. Every address returned by getTriggerableVaultsBatch satisfies isRecoveryDue
+ *         • USERS: three `EchidnaActor` contracts act as vault users. The harness itself is never a
+ *           vault user (as msg.sender it would be a single address, and a lookup of fixed constants
+ *           would never match it).
+ *         • BACKUPS: three `EchidnaBackup` contracts, one of which starts out rejecting ETH and which
+ *           the fuzzer can toggle, so failed recovery, retries and abandonment are reachable.
+ *         • TIME: recovery needs MIN_INACTIVITY_PERIOD (180 days) to elapse. Set `maxTimeDelay` in
+ *           echidna.config.yml to at least that (e.g. 15552000), otherwise recovery is rarely due.
  *
- *         ACTORS
+ *         TWO KINDS OF CHECK
  *         ─────────────────────────────────────────────────────────────────────
- *         ACTOR1, ACTOR2, ACTOR3 — regular users (register, deposit, send, etc.)
- *         Addresses are fixed to match echidna.config.yml senders.
+ *         • State properties: hold after every call, over the three actors.
+ *         • Action checks: an action compares the actor's state before and after its own call and
+ *           records a violation flag, which a property then reads. Used for rules about a *call*
+ *           (an abandoned wallet's deposit must revert; owner activity must reset the counter).
+ *
+ *         PROPERTIES
+ *         ─────────────────────────────────────────────────────────────────────
+ *         1.  Contract ETH balance equals the sum of all actor vault balances (active or abandoned)
+ *         2.  The registry holds exactly the active actors, once each
+ *         3.  A wallet is never both active and abandoned
+ *         4.  Abandoned wallets: not active, not in the registry, counter == MAX, backup blacklisted
+ *         5.  Active wallets: counter < MAX, period within [MIN, MAX], backup non-zero and not self
+ *         6.  Funds are never orphaned: balance > 0 implies active or abandoned
+ *         7.  getTriggerableVaultsBatch returns exactly the wallets where isRecoveryDue is true
+ *         8.  A zero-balance wallet is never recovery due
+ *         9.  No call that must revert on an abandoned wallet succeeds, and none mutates it
+ *         10. Successful owner activity on an active wallet leaves the failed-attempt counter at 0
  */
 contract AeternumVaultEchidna {
     /// --- STATE ---
     AeternumVault internal vault;
+    EchidnaActor[3] internal actors;
+    EchidnaBackup[3] internal backups;
 
-    /// @dev Fixed actor addresses — must match echidna.config.yml senders.
-    address internal constant ACTOR1 = address(0x1000000000000000000000000000000000000000);
-    address internal constant ACTOR2 = address(0x2000000000000000000000000000000000000000);
-    address internal constant ACTOR3 = address(0x3000000000000000000000000000000000000000);
+    address internal constant SINK = address(0xDEAD);
 
-    /// @dev Backup addresses — distinct from all actor addresses.
-    address internal constant BACKUP1 = address(0xB0000000000000000000000000000000000000B1);
-    address internal constant BACKUP2 = address(0xB0000000000000000000000000000000000000B2);
-    address internal constant BACKUP3 = address(0xB0000000000000000000000000000000000000b3);
+    uint8 internal immutable MAX_ATTEMPTS;
+    uint256 internal immutable MIN_PERIOD;
+    uint256 internal immutable MAX_PERIOD;
 
-    /// @dev Base inactivity period used for registration actions.
-    uint256 internal constant MIN_PERIOD = 180 days;
+    /// @dev Violation flags set by the action checks and read by properties 9 and 10.
+    bool internal abandonedCallSucceeded;
+    bool internal abandonedWalletMutated;
+    bool internal counterNotReset;
 
     /// --- CONSTRUCTOR ---
     constructor() payable {
-        vault = new AeternumVault(
-            180 days, // MIN_INACTIVITY_PERIOD
-            3650 days, // MAX_INACTIVITY_PERIOD
-            3 // MAX_RECOVERY_ATTEMPTS
-        );
+        vault = new AeternumVault(180 days, 3650 days, 3);
+        MAX_ATTEMPTS = vault.MAX_RECOVERY_ATTEMPTS();
+        MIN_PERIOD = vault.MIN_INACTIVITY_PERIOD();
+        MAX_PERIOD = vault.MAX_INACTIVITY_PERIOD();
+
+        for (uint256 i = 0; i < 3; i++) {
+            actors[i] = new EchidnaActor{value: 100 ether}();
+        }
+        backups[0] = new EchidnaBackup(false);
+        backups[1] = new EchidnaBackup(false);
+        backups[2] = new EchidnaBackup(true); // rejects ETH until the fuzzer toggles it
     }
 
-    /// --- ACTOR HELPERS ---
-    /// @dev Maps a fuzzed uint8 seed to one of three actor/backup pairs.
-    function _toActor(uint8 seed) internal pure returns (address actor, address backup) {
-        if (seed % 3 == 0) return (ACTOR1, BACKUP1);
-        if (seed % 3 == 1) return (ACTOR2, BACKUP2);
-        return (ACTOR3, BACKUP3);
+    /// --- HELPERS ---
+    function _actor(uint8 seed) internal view returns (EchidnaActor) {
+        return actors[seed % 3];
     }
 
-    /// @dev Returns true if the actor is currently registered in the vault.
-    function _isRegistered(address actor) internal view returns (bool) {
-        return vault.isRegistered(actor);
+    function _backup(uint8 seed) internal view returns (address) {
+        return address(backups[seed % 3]);
+    }
+
+    /// @dev Maps a random seed into [min, max] by wrapping. Clamping would send almost every random
+    ///      uint256 to `max`, so every deposit would be the maximum and every period the longest.
+    function _bound(uint256 value, uint256 min, uint256 max) internal pure returns (uint256) {
+        return min + (value % (max - min + 1));
+    }
+
+    /// @dev Half of all periods are exactly MIN_INACTIVITY_PERIOD so recovery becomes due within
+    ///      a handful of time delays; the rest span the full allowed range.
+    function _period(uint256 seed) internal view returns (uint256) {
+        return seed % 2 == 0 ? MIN_PERIOD : _bound(seed / 2, MIN_PERIOD, MAX_PERIOD);
+    }
+
+    function _cfg(address wallet) internal view returns (IAeternumVault.RecoveryConfig memory) {
+        return vault.getRecoveryConfig(wallet);
+    }
+
+    function _inRegistry(address wallet) internal view returns (bool) {
+        address[] memory wallets = vault.getRegisteredWallets(0, vault.getTotalRegistered());
+        for (uint256 i = 0; i < wallets.length; i++) {
+            if (wallets[i] == wallet) return true;
+        }
+        return false;
+    }
+
+    /**
+     * @dev Checks run after an owner-activity call (deposit, ping, updates, withdrawAll, send).
+     *      `mustRevertIfAbandoned` is true for calls that cannot restore monitoring.
+     */
+    function _checkOwnerCall(address actor, IAeternumVault.RecoveryConfig memory pre, bool ok, bool mustRevertIfAbandoned)
+        internal
+    {
+        if (!ok) return;
+        IAeternumVault.RecoveryConfig memory post = _cfg(actor);
+
+        if (pre.isAbandoned) {
+            if (mustRevertIfAbandoned) abandonedCallSucceeded = true;
+            // Even the calls that are allowed (withdrawAll, send) must leave the abandoned state alone.
+            if (!post.isAbandoned || post.isActive) abandonedWalletMutated = true;
+            if (post.backupAddress != pre.backupAddress) abandonedWalletMutated = true;
+            if (post.failedRecoveryAttempts != pre.failedRecoveryAttempts) abandonedWalletMutated = true;
+            if (post.lastActivity != pre.lastActivity && mustRevertIfAbandoned) abandonedWalletMutated = true;
+        }
+
+        if (pre.isActive && post.failedRecoveryAttempts != 0) counterNotReset = true;
     }
 
     /// --- FUZZED ACTIONS ---
 
-    /**
-     * @notice Register a vault for a fuzzed actor with 1 ETH initial deposit.
-     */
-    function action_register(uint8 actorSeed) external payable {
-        (address actor, address backup) = _toActor(actorSeed);
-        if (_isRegistered(actor)) return;
-
-        try vault.register{value: 1 ether}(backup, MIN_PERIOD) {} catch {}
+    /// @notice An actor registers with a fuzzed backup, period and initial deposit (0 to 2 ETH).
+    function action_register(uint8 actorSeed, uint8 backupSeed, uint256 periodSeed, uint256 valueSeed) external {
+        EchidnaActor a = _actor(actorSeed);
+        uint256 period = _period(periodSeed);
+        uint256 value = valueSeed % 2 ether;
+        a.exec(
+            address(vault), value, abi.encodeCall(IAeternumVault.register, (_backup(backupSeed), period))
+        );
     }
 
-    /**
-     * @notice Deposit ETH into a fuzzed actor's vault.
-     * @param  amount Fuzzed deposit amount bounded to [0.001, 10] ETH.
-     */
-    function action_deposit(uint8 actorSeed, uint256 amount) external payable {
-        (address actor,) = _toActor(actorSeed);
-        if (!_isRegistered(actor)) return;
-
-        amount = _bound(amount, 0.001 ether, 10 ether);
-
-        try vault.deposit{value: amount}() {} catch {}
+    function action_deposit(uint8 actorSeed, uint256 amountSeed) external {
+        EchidnaActor a = _actor(actorSeed);
+        IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
+        bool ok = a.exec(address(vault), _bound(amountSeed, 1, 5 ether), abi.encodeCall(IAeternumVault.deposit, ()));
+        _checkOwnerCall(address(a), pre, ok, true);
     }
 
-    /**
-     * @notice Send ETH from a fuzzed actor's vault to a fixed recipient.
-     * @param  amount Fuzzed send amount bounded to the actor's vault balance.
-     */
-    function action_send(uint8 actorSeed, uint256 amount) external {
-        (address actor,) = _toActor(actorSeed);
-        if (!_isRegistered(actor)) return;
-
-        IAeternumVault.RecoveryConfig memory cfg = vault.getRecoveryConfig(actor);
-        if (cfg.balance == 0) return;
-
-        amount = _bound(amount, 1, cfg.balance);
-        address recipient = address(0xDEAD);
-
-        try vault.send(recipient, amount) {} catch {}
+    function action_send(uint8 actorSeed, uint256 amountSeed, uint8 recipientSeed) external {
+        EchidnaActor a = _actor(actorSeed);
+        IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
+        uint256 amount = pre.balance == 0 ? 1 : _bound(amountSeed, 1, pre.balance);
+        // Recipient: a sink, another actor, or a backup contract that may reject ETH.
+        address to = recipientSeed % 3 == 0 ? SINK : recipientSeed % 3 == 1 ? address(_actor(recipientSeed)) : _backup(recipientSeed);
+        bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.send, (to, amount)));
+        _checkOwnerCall(address(a), pre, ok, false);
     }
 
-    /**
-     * @notice Withdraw entire ETH balance from a fuzzed actor's vault.
-     */
     function action_withdrawAll(uint8 actorSeed) external {
-        (address actor,) = _toActor(actorSeed);
-        if (!_isRegistered(actor)) return;
-
-        try vault.withdrawAll() {} catch {}
+        EchidnaActor a = _actor(actorSeed);
+        IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
+        bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.withdrawAll, ()));
+        _checkOwnerCall(address(a), pre, ok, false);
     }
 
-    /**
-     * @notice Ping a fuzzed actor's vault to reset the inactivity timer.
-     */
     function action_ping(uint8 actorSeed) external {
-        (address actor,) = _toActor(actorSeed);
-        if (!_isRegistered(actor)) return;
-
-        try vault.ping() {} catch {}
+        EchidnaActor a = _actor(actorSeed);
+        IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
+        bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.ping, ()));
+        _checkOwnerCall(address(a), pre, ok, true);
     }
 
-    /**
-     * @notice Update backup address for a fuzzed actor.
-     * @param  newBackupSeed Seed used to derive a deterministic new backup address.
-     */
-    function action_updateBackupAddress(uint8 actorSeed, uint8 newBackupSeed) external {
-        (address actor,) = _toActor(actorSeed);
-        if (!_isRegistered(actor)) return;
-
-        address newBackup = address(uint160(uint256(keccak256(abi.encode(newBackupSeed, "backup")))));
-        if (newBackup == actor || newBackup == address(0)) return;
-
-        try vault.updateBackupAddress(newBackup) {} catch {}
+    function action_updateBackupAddress(uint8 actorSeed, uint8 backupSeed) external {
+        EchidnaActor a = _actor(actorSeed);
+        IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
+        bool ok = a.exec(
+            address(vault), 0, abi.encodeCall(IAeternumVault.updateBackupAddress, (_backup(backupSeed)))
+        );
+        _checkOwnerCall(address(a), pre, ok, true);
     }
 
-    /**
-     * @notice Update inactivity period for a fuzzed actor.
-     * @param  periodSeed Fuzzed seed bounded to [MIN_PERIOD, MAX_INACTIVITY_PERIOD].
-     */
     function action_updateInactivityPeriod(uint8 actorSeed, uint256 periodSeed) external {
-        (address actor,) = _toActor(actorSeed);
-        if (!_isRegistered(actor)) return;
-
-        uint256 newPeriod = _bound(periodSeed, vault.MIN_INACTIVITY_PERIOD(), vault.MAX_INACTIVITY_PERIOD());
-
-        try vault.updateInactivityPeriod(newPeriod) {} catch {}
+        EchidnaActor a = _actor(actorSeed);
+        IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
+        uint256 period = _period(periodSeed);
+        bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.updateInactivityPeriod, (period)));
+        _checkOwnerCall(address(a), pre, ok, true);
     }
 
-    /**
-     * @notice Cancel recovery for a fuzzed actor, withdrawing all escrowed ETH.
-     */
     function action_cancelRecovery(uint8 actorSeed) external {
-        (address actor,) = _toActor(actorSeed);
-        if (!_isRegistered(actor)) return;
-
-        try vault.cancelRecovery() {} catch {}
+        _actor(actorSeed).exec(address(vault), 0, abi.encodeCall(IAeternumVault.cancelRecovery, ()));
     }
 
-    /**
-     * @notice Trigger recovery for a fuzzed actor's wallet.
-     *
-     * @dev    Exercises all `_executeRecovery` branching paths across Echidna's
-     *         random call sequences:
-     *
-     *           Silent return paths (no state change, no revert):
-     *             • wallet not due — timestamp has not passed deadline
-     *             • balance is zero — wallet registered with no funds
-     *             • not active — wallet was cancelled or never registered
-     *             • already executed — a prior call in the same sequence recovered it
-     *
-     *           Execution path (all conditions met):
-     *             • ETH transfers to backup address
-     *             • wallet removed from registry
-     *             • RecoveryExecuted emitted
-     *
-     *           Failure-and-retry path (backup rejects ETH):
-     *             • state restored, failedRecoveryAttempts incremented
-     *             • RecoveryFailed emitted
-     *
-     *           Abandonment path (MAX_RECOVERY_ATTEMPTS exhausted):
-     *             • wallet permanently deregistered
-     *             • RecoveryAbandoned emitted
-     *
-     *         The permissionless entry point is exercised by calling this action
-     *         from any Echidna sender — not just the vault owner — verifying that
-     *         the contract enforces safety through storage validation alone.
-     */
+    /// @notice Permissionless: called by the harness, which is not a vault user.
     function action_triggerRecovery(uint8 actorSeed) external {
-        (address actor,) = _toActor(actorSeed);
-        try vault.triggerRecovery(actor) {} catch {}
+        try vault.triggerRecovery(address(_actor(actorSeed))) {} catch {}
+    }
+
+    /// @notice Permissionless keeper (or griefer) triggering the same wallet several times in a row.
+    ///         Against a rejecting backup this walks the wallet through retries to abandonment.
+    function action_triggerRecoveryBatch(uint8 actorSeed, uint8 times) external {
+        address wallet = address(_actor(actorSeed));
+        uint256 n = uint256(times) % (uint256(MAX_ATTEMPTS) + 1);
+        for (uint256 i = 0; i < n; i++) {
+            try vault.triggerRecovery(wallet) {} catch {}
+        }
+    }
+
+    /// @notice Flip a backup between accepting and rejecting ETH.
+    function action_toggleBackup(uint8 backupSeed, bool rejecting) external {
+        backups[backupSeed % 3].setRejecting(rejecting);
     }
 
     /// --- ECHIDNA PROPERTIES ---
 
-    /**
-     * @notice PROPERTY 1: Contract ETH balance must always be >= sum of all user vault balances.
-     * @dev    With no protocol fee, contract balance should equal the exact sum of user
-     *         balances. >= tolerates any ETH received via selfdestruct.
-     *         A violation means user funds have been lost, stolen, or double-spent.
-     */
-    function echidna_contractBalanceCoversUserFunds() external view returns (bool) {
-        uint256 total = vault.getTotalRegistered();
-        address[] memory wallets = vault.getRegisteredWallets(0, total);
-
-        uint256 sumUserBalances = 0;
-        for (uint256 i = 0; i < wallets.length; i++) {
-            sumUserBalances += vault.getRecoveryConfig(wallets[i]).balance;
+    /// @notice PROPERTY 1: contract ETH == sum of every actor's vault balance, abandoned wallets included.
+    /// @dev    Nothing else can fund the vault (receive() reverts, the harness never self-destructs into it),
+    ///         so equality holds. A violation is lost or stuck funds, or double-counting.
+    function echidna_contractBalanceEqualsSumOfVaultBalances() external view returns (bool) {
+        uint256 sum = 0;
+        for (uint256 i = 0; i < 3; i++) {
+            sum += _cfg(address(actors[i])).balance;
         }
-
-        return address(vault).balance >= sumUserBalances;
+        return address(vault).balance == sum;
     }
 
-    /**
-     * @notice PROPERTY 2: Every wallet in the registered wallets array must have isActive == true.
-     * @dev    A violation means a recovered, cancelled, or abandoned wallet was not
-     *         removed from the registry by _removeFromRegistry.
-     */
-    function echidna_registeredWalletsAreAlwaysActive() external view returns (bool) {
-        uint256 total = vault.getTotalRegistered();
-        address[] memory wallets = vault.getRegisteredWallets(0, total);
-
-        for (uint256 i = 0; i < wallets.length; i++) {
-            if (!vault.getRecoveryConfig(wallets[i]).isActive) return false;
+    /// @notice PROPERTY 2: the registry holds exactly the active actors, once each.
+    /// @dev    Counting active actors independently of the registry makes this a real cross-check
+    ///         (comparing getTotalRegistered() with the length of the same array cannot fail).
+    function echidna_registryMatchesActiveWallets() external view returns (bool) {
+        uint256 activeCount = 0;
+        for (uint256 i = 0; i < 3; i++) {
+            address w = address(actors[i]);
+            bool active = _cfg(w).isActive;
+            if (active) {
+                activeCount++;
+                if (!_inRegistry(w)) return false;
+            }
         }
-        return true;
+        return vault.getTotalRegistered() == activeCount;
     }
 
-    /**
-     * @notice PROPERTY 3: No wallet in the registry should be abandoned.
-     * @dev    Abandoned wallets must be permanently removed from the registry.
-     *         isAbandoned and isActive being true simultaneously is impossible by design,
-     *         and is independently verified by Property 5.
-     */
-    function echidna_noAbandonedWalletInRegistry() external view returns (bool) {
-        uint256 total = vault.getTotalRegistered();
-        address[] memory wallets = vault.getRegisteredWallets(0, total);
-
-        for (uint256 i = 0; i < wallets.length; i++) {
-            if (vault.getRecoveryConfig(wallets[i]).isAbandoned) return false;
-        }
-        return true;
-    }
-
-    /**
-     * @notice PROPERTY 4: getTotalRegistered must equal the actual registry array length.
-     * @dev    Tests that registry bookkeeping stays consistent across all operations.
-     *         A violation indicates a mismatch between the length counter and the array.
-     */
-    function echidna_registryLengthIsConsistent() external view returns (bool) {
-        uint256 reported = vault.getTotalRegistered();
-        address[] memory wallets = vault.getRegisteredWallets(0, reported);
-        return wallets.length == reported;
-    }
-
-    /**
-     * @notice PROPERTY 5: A wallet cannot be both active and abandoned simultaneously.
-     * @dev    isActive and isAbandoned are mutually exclusive states. A violation means
-     *         the abandonment path in _executeRecovery failed to clear isActive before
-     *         setting isAbandoned.
-     */
+    /// @notice PROPERTY 3: a wallet is never both active and abandoned.
     function echidna_activeAndAbandonedAreMutuallyExclusive() external view returns (bool) {
-        address[3] memory actors = [ACTOR1, ACTOR2, ACTOR3];
-
-        for (uint256 i = 0; i < actors.length; i++) {
-            IAeternumVault.RecoveryConfig memory cfg = vault.getRecoveryConfig(actors[i]);
-            if (cfg.isActive && cfg.isAbandoned) return false;
+        for (uint256 i = 0; i < 3; i++) {
+            IAeternumVault.RecoveryConfig memory c = _cfg(address(actors[i]));
+            if (c.isActive && c.isAbandoned) return false;
         }
         return true;
     }
 
-    /**
-     * @notice PROPERTY 6: Every registered wallet must have a non-zero, non-self backup address.
-     * @dev    register() and updateBackupAddress() enforce this. A violation means
-     *         input validation was bypassed.
-     */
-    function echidna_registeredWalletsHaveValidBackup() external view returns (bool) {
+    /// @notice PROPERTY 4: an abandoned wallet is out of monitoring and keeps its final state.
+    function echidna_abandonedWalletsAreConsistent() external view returns (bool) {
+        for (uint256 i = 0; i < 3; i++) {
+            address w = address(actors[i]);
+            IAeternumVault.RecoveryConfig memory c = _cfg(w);
+            if (!c.isAbandoned) continue;
+            if (c.isActive) return false;
+            if (_inRegistry(w)) return false;
+            if (c.failedRecoveryAttempts != MAX_ATTEMPTS) return false;
+            if (!vault.isBackupAbandoned(c.backupAddress)) return false;
+        }
+        return true;
+    }
+
+    /// @notice PROPERTY 5: active wallets are well formed.
+    function echidna_activeWalletsAreWellFormed() external view returns (bool) {
+        for (uint256 i = 0; i < 3; i++) {
+            address w = address(actors[i]);
+            IAeternumVault.RecoveryConfig memory c = _cfg(w);
+            if (!c.isActive) continue;
+            if (c.failedRecoveryAttempts >= MAX_ATTEMPTS) return false;
+            if (c.inactivityPeriod < MIN_PERIOD || c.inactivityPeriod > MAX_PERIOD) return false;
+            if (c.backupAddress == address(0) || c.backupAddress == w) return false;
+        }
+        return true;
+    }
+
+    /// @notice PROPERTY 6: funds are never orphaned. A wallet holding ETH can always reach it
+    ///         (onlyRegistered admits active and abandoned wallets).
+    function echidna_fundsAreNeverOrphaned() external view returns (bool) {
+        for (uint256 i = 0; i < 3; i++) {
+            IAeternumVault.RecoveryConfig memory c = _cfg(address(actors[i]));
+            if (c.balance > 0 && !c.isActive && !c.isAbandoned) return false;
+        }
+        return true;
+    }
+
+    /// @notice PROPERTY 7: getTriggerableVaultsBatch returns exactly the wallets that isRecoveryDue accepts.
+    /// @dev    Both directions: nothing returned that is not due, and nothing due that is missing.
+    function echidna_batchMatchesIsRecoveryDue() external view returns (bool) {
         uint256 total = vault.getTotalRegistered();
-        address[] memory wallets = vault.getRegisteredWallets(0, total);
+        address[] memory batch = vault.getTriggerableVaultsBatch(0, total);
 
-        for (uint256 i = 0; i < wallets.length; i++) {
-            IAeternumVault.RecoveryConfig memory cfg = vault.getRecoveryConfig(wallets[i]);
-            if (cfg.backupAddress == address(0)) return false;
-            if (cfg.backupAddress == wallets[i]) return false;
+        for (uint256 i = 0; i < batch.length; i++) {
+            if (!vault.isRecoveryDue(batch[i])) return false;
+        }
+        for (uint256 i = 0; i < 3; i++) {
+            address w = address(actors[i]);
+            bool inBatch = false;
+            for (uint256 j = 0; j < batch.length; j++) {
+                if (batch[j] == w) inBatch = true;
+            }
+            if (vault.isRecoveryDue(w) != inBatch) return false;
         }
         return true;
     }
 
-    /**
-     * @notice PROPERTY 7: Every registered wallet's inactivity period must be >= MIN_INACTIVITY_PERIOD.
-     * @dev    A violation means the minimum period validation in register() or
-     *         updateInactivityPeriod() was bypassed.
-     */
-    function echidna_walletPeriodAboveMin() external view returns (bool) {
-        uint256 minPeriod = vault.MIN_INACTIVITY_PERIOD();
-        address[3] memory actors = [ACTOR1, ACTOR2, ACTOR3];
-
-        for (uint256 i = 0; i < actors.length; i++) {
-            IAeternumVault.RecoveryConfig memory cfg = vault.getRecoveryConfig(actors[i]);
-            if (!cfg.isActive) continue;
-            if (cfg.inactivityPeriod < minPeriod) return false;
-        }
-        return true;
-    }
-
-    /**
-     * @notice PROPERTY 8: No wallet with zero balance should ever be flagged as recovery due.
-     * @dev    isRecoveryDue requires balance > 0. A violation means a zero-balance
-     *         recovery could be triggered, causing a no-op ETH transfer.
-     */
+    /// @notice PROPERTY 8: a zero-balance wallet is never recovery due.
     function echidna_zeroBalanceNeverRecoveryDue() external view returns (bool) {
-        address[3] memory actors = [ACTOR1, ACTOR2, ACTOR3];
-
-        for (uint256 i = 0; i < actors.length; i++) {
-            IAeternumVault.RecoveryConfig memory cfg = vault.getRecoveryConfig(actors[i]);
-            if (cfg.balance == 0 && vault.isRecoveryDue(actors[i])) return false;
+        for (uint256 i = 0; i < 3; i++) {
+            address w = address(actors[i]);
+            if (_cfg(w).balance == 0 && vault.isRecoveryDue(w)) return false;
         }
         return true;
     }
 
-    /**
-     * @notice PROPERTY 9: Inactivity period must never exceed MAX_INACTIVITY_PERIOD.
-     * @dev    A violation means the ceiling validation in register() or
-     *         updateInactivityPeriod() was bypassed.
-     */
-    function echidna_inactivityPeriodNeverExceedsMax() external view returns (bool) {
-        uint256 maxPeriod = vault.MAX_INACTIVITY_PERIOD();
-        address[3] memory actors = [ACTOR1, ACTOR2, ACTOR3];
-
-        for (uint256 i = 0; i < actors.length; i++) {
-            IAeternumVault.RecoveryConfig memory cfg = vault.getRecoveryConfig(actors[i]);
-            if (!cfg.isActive) continue;
-            if (cfg.inactivityPeriod > maxPeriod) return false;
-        }
-        return true;
+    /// @notice PROPERTY 9: deposit, ping and config updates revert on an abandoned wallet, and no call mutates it.
+    function echidna_abandonedWalletsAreNeverOperated() external view returns (bool) {
+        return !abandonedCallSucceeded && !abandonedWalletMutated;
     }
 
-    /**
-     * @notice PROPERTY 10: Failed recovery attempts must never exceed MAX_RECOVERY_ATTEMPTS.
-     * @dev    Once failedRecoveryAttempts reaches MAX, _executeRecovery sets isAbandoned
-     *         and removes the wallet from monitoring. A count above the max means the
-     *         abandonment branch did not fire correctly.
-     */
-    function echidna_failedAttemptsNeverExceedMax() external view returns (bool) {
-        uint8 maxAttempts = vault.MAX_RECOVERY_ATTEMPTS();
-        address[3] memory actors = [ACTOR1, ACTOR2, ACTOR3];
-
-        for (uint256 i = 0; i < actors.length; i++) {
-            IAeternumVault.RecoveryConfig memory cfg = vault.getRecoveryConfig(actors[i]);
-            if (cfg.failedRecoveryAttempts > maxAttempts) return false;
-        }
-        return true;
+    /// @notice PROPERTY 10: successful owner activity on an active wallet leaves the failed-attempt counter at 0.
+    function echidna_ownerActivityResetsFailedAttempts() external view returns (bool) {
+        return !counterNotReset;
     }
 
-    /**
-     * @notice PROPERTY 11: Abandoned wallets must not appear in the registered wallets registry.
-     * @dev    On abandonment, _removeFromRegistry is called. Any abandoned wallet still
-     *         present in s_registeredWallets indicates a registry corruption in the
-     *         abandonment branch of _executeRecovery.
-     */
-    function echidna_abandonedWalletsNotInRegistry() external view returns (bool) {
-        uint256 total = vault.getTotalRegistered();
-        address[] memory wallets = vault.getRegisteredWallets(0, total);
-
-        for (uint256 i = 0; i < wallets.length; i++) {
-            if (vault.getRecoveryConfig(wallets[i]).isAbandoned) return false;
-        }
-        return true;
-    }
-
-    /**
-     * @notice PROPERTY 12: Every address returned by getTriggerableVaultsBatch must satisfy isRecoveryDue.
-     * @dev    getTriggerableVaultsBatch is the keeper bot's primary scanning tool. Any wallet it
-     *         returns must independently satisfy all three recovery conditions:
-     *         isActive == true, balance > 0, and timestamp >= lastActivity + inactivityPeriod.
-     *         A violation means the batch view is returning wallets that are not actually
-     *         triggerable, which would cause the keeper bot to waste gas on no-op calls.
-     */
-    function echidna_getTriggerableVaultsBatchConsistency() external view returns (bool) {
-        uint256 total = vault.getTotalRegistered();
-        if (total == 0) return true;
-
-        address[] memory triggerable = vault.getTriggerableVaultsBatch(0, total);
-
-        for (uint256 i = 0; i < triggerable.length; i++) {
-            if (!vault.isRecoveryDue(triggerable[i])) return false;
-        }
-        return true;
-    }
-
-    /// --- INTERNAL HELPERS ---
-    /// @dev Bounds a value to [min, max] — mirrors Foundry's bound().
-    function _bound(uint256 value, uint256 min, uint256 max) internal pure returns (uint256) {
-        if (value < min) return min;
-        if (value > max) return max;
-        return value;
-    }
-
-    /// @dev Allows the contract to receive ETH for funding actor actions.
+    /// @dev Lets the contract receive ETH.
     receive() external payable {}
 }
