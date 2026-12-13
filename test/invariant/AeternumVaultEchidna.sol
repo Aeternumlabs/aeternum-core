@@ -71,7 +71,8 @@ contract EchidnaBackup {
  *         • State properties: hold after every call, over the three actors.
  *         • Action checks: an action compares the actor's state before and after its own call and
  *           records a violation flag, which a property then reads. Used for rules about a *call*
- *           (an abandoned wallet's deposit must revert; owner activity must reset the counter).
+ *           (an abandoned wallet's deposit must revert; owner activity must reset the counter;
+ *           a recovery pays exactly the vault balance or consumes exactly one attempt).
  *
  *         PROPERTIES
  *         ─────────────────────────────────────────────────────────────────────
@@ -85,6 +86,13 @@ contract EchidnaBackup {
  *         8.  A zero-balance wallet is never recovery due
  *         9.  No call that must revert on an abandoned wallet succeeds, and none mutates it
  *         10. Successful owner activity on an active wallet leaves the failed-attempt counter at 0
+ *         11. Invalid inputs are always rejected: zero, self or blacklisted backup; period outside
+ *             [MIN, MAX] (register and the update functions)
+ *         12. cancelRecovery fully unregisters: not active, not abandoned, balance 0, out of the
+ *             registry, refund received exactly; an owner can always cancel
+ *         13. triggerRecovery outcomes are exact: never reverts; not due changes nothing; a successful
+ *             recovery pays exactly the vault balance; a failed one keeps the funds and consumes
+ *             exactly one attempt (abandonment at MAX_RECOVERY_ATTEMPTS)
  */
 contract AeternumVaultEchidna {
     /// --- STATE ---
@@ -102,6 +110,11 @@ contract AeternumVaultEchidna {
     bool internal abandonedCallSucceeded;
     bool internal abandonedWalletMutated;
     bool internal counterNotReset;
+
+    /// @dev Violation flags read by properties 11, 12 and 13.
+    bool internal invalidInputAccepted;
+    bool internal cancelOutcomeWrong;
+    bool internal recoveryOutcomeWrong;
 
     /// --- CONSTRUCTOR ---
     constructor() payable {
@@ -155,12 +168,9 @@ contract AeternumVaultEchidna {
      * @dev Checks run after an owner-activity call (deposit, ping, updates, withdrawAll, send).
      *      `mustRevertIfAbandoned` is true for calls that cannot restore monitoring.
      */
-    function _checkOwnerCall(
-        address actor,
-        IAeternumVault.RecoveryConfig memory pre,
-        bool ok,
-        bool mustRevertIfAbandoned
-    ) internal {
+    function _checkOwnerCall(address actor, IAeternumVault.RecoveryConfig memory pre, bool ok, bool mustRevertIfAbandoned)
+        internal
+    {
         if (!ok) return;
         IAeternumVault.RecoveryConfig memory post = _cfg(actor);
 
@@ -183,7 +193,9 @@ contract AeternumVaultEchidna {
         EchidnaActor a = _actor(actorSeed);
         uint256 period = _period(periodSeed);
         uint256 value = valueSeed % 2 ether;
-        a.exec(address(vault), value, abi.encodeCall(IAeternumVault.register, (_backup(backupSeed), period)));
+        a.exec(
+            address(vault), value, abi.encodeCall(IAeternumVault.register, (_backup(backupSeed), period))
+        );
     }
 
     function action_deposit(uint8 actorSeed, uint256 amountSeed) external {
@@ -198,9 +210,7 @@ contract AeternumVaultEchidna {
         IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
         uint256 amount = pre.balance == 0 ? 1 : _bound(amountSeed, 1, pre.balance);
         // Recipient: a sink, another actor, or a backup contract that may reject ETH.
-        address to = recipientSeed % 3 == 0
-            ? SINK
-            : recipientSeed % 3 == 1 ? address(_actor(recipientSeed)) : _backup(recipientSeed);
+        address to = recipientSeed % 3 == 0 ? SINK : recipientSeed % 3 == 1 ? address(_actor(recipientSeed)) : _backup(recipientSeed);
         bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.send, (to, amount)));
         _checkOwnerCall(address(a), pre, ok, false);
     }
@@ -222,7 +232,9 @@ contract AeternumVaultEchidna {
     function action_updateBackupAddress(uint8 actorSeed, uint8 backupSeed) external {
         EchidnaActor a = _actor(actorSeed);
         IAeternumVault.RecoveryConfig memory pre = _cfg(address(a));
-        bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.updateBackupAddress, (_backup(backupSeed))));
+        bool ok = a.exec(
+            address(vault), 0, abi.encodeCall(IAeternumVault.updateBackupAddress, (_backup(backupSeed)))
+        );
         _checkOwnerCall(address(a), pre, ok, true);
     }
 
@@ -235,12 +247,25 @@ contract AeternumVaultEchidna {
     }
 
     function action_cancelRecovery(uint8 actorSeed) external {
-        _actor(actorSeed).exec(address(vault), 0, abi.encodeCall(IAeternumVault.cancelRecovery, ()));
+        EchidnaActor a = _actor(actorSeed);
+        address w = address(a);
+        IAeternumVault.RecoveryConfig memory pre = _cfg(w);
+        uint256 ownerBefore = w.balance;
+
+        bool ok = a.exec(address(vault), 0, abi.encodeCall(IAeternumVault.cancelRecovery, ()));
+
+        // An active or abandoned owner can always exit (the actor accepts ETH).
+        if ((pre.isActive || pre.isAbandoned) && !ok) cancelOutcomeWrong = true;
+        if (!ok) return;
+
+        IAeternumVault.RecoveryConfig memory post = _cfg(w);
+        if (post.isActive || post.isAbandoned || post.balance != 0 || _inRegistry(w)) cancelOutcomeWrong = true;
+        if (w.balance != ownerBefore + pre.balance) cancelOutcomeWrong = true;
     }
 
     /// @notice Permissionless: called by the harness, which is not a vault user.
     function action_triggerRecovery(uint8 actorSeed) external {
-        try vault.triggerRecovery(address(_actor(actorSeed))) {} catch {}
+        _triggerAndCheck(address(_actor(actorSeed)));
     }
 
     /// @notice Permissionless keeper (or griefer) triggering the same wallet several times in a row.
@@ -249,8 +274,114 @@ contract AeternumVaultEchidna {
         address wallet = address(_actor(actorSeed));
         uint256 n = uint256(times) % (uint256(MAX_ATTEMPTS) + 1);
         for (uint256 i = 0; i < n; i++) {
-            try vault.triggerRecovery(wallet) {} catch {}
+            _triggerAndCheck(wallet);
         }
+    }
+
+    /**
+     * @dev Calls triggerRecovery and checks the outcome against the state read just before it.
+     *
+     *      • never reverts (permissionless keeper entry point)
+     *      • not due: nothing changes, no retry slot is consumed, nothing is paid
+     *      • due and the backup accepts: the backup receives exactly the old vault balance, the vault's
+     *        ETH falls by the same amount, and the wallet ends inactive, not abandoned, balance 0
+     *      • due and the backup rejects: nothing is paid, the balance is kept, the counter rises by
+     *        exactly 1, and the wallet is abandoned (out of the registry, backup blacklisted) if that
+     *        reaches MAX_RECOVERY_ATTEMPTS, otherwise still active and in the registry
+     *
+     *      The counter is deliberately not checked on success: the contract increments it before the
+     *      transfer and does not undo that when the transfer succeeds, so a recovered wallet shows
+     *      failedRecoveryAttempts == previous + 1. register() resets it.
+     */
+    function _triggerAndCheck(address wallet) internal {
+        IAeternumVault.RecoveryConfig memory pre = _cfg(wallet);
+        bool wasDue = vault.isRecoveryDue(wallet);
+        address backup = pre.backupAddress;
+        uint256 backupBefore = backup.balance;
+        uint256 vaultBefore = address(vault).balance;
+
+        try vault.triggerRecovery(wallet) {}
+        catch {
+            recoveryOutcomeWrong = true; // triggerRecovery never reverts
+            return;
+        }
+
+        IAeternumVault.RecoveryConfig memory post = _cfg(wallet);
+        if (backup.balance < backupBefore) {
+            recoveryOutcomeWrong = true;
+            return;
+        }
+        uint256 paid = backup.balance - backupBefore;
+
+        if (!wasDue) {
+            if (
+                paid != 0 || address(vault).balance != vaultBefore || post.balance != pre.balance
+                    || post.isActive != pre.isActive || post.isAbandoned != pre.isAbandoned
+                    || post.failedRecoveryAttempts != pre.failedRecoveryAttempts
+            ) recoveryOutcomeWrong = true;
+            return;
+        }
+
+        if (paid != 0) {
+            // Recovered: exactly the vault balance moved to the backup.
+            if (
+                paid != pre.balance || address(vault).balance + pre.balance != vaultBefore || post.balance != 0
+                    || post.isActive || post.isAbandoned || _inRegistry(wallet)
+            ) recoveryOutcomeWrong = true;
+            return;
+        }
+
+        // The backup rejected: funds kept, exactly one attempt consumed.
+        uint256 expectedAttempts = uint256(pre.failedRecoveryAttempts) + 1;
+        if (
+            address(vault).balance != vaultBefore || post.balance != pre.balance
+                || uint256(post.failedRecoveryAttempts) != expectedAttempts
+        ) {
+            recoveryOutcomeWrong = true;
+            return;
+        }
+        if (expectedAttempts >= MAX_ATTEMPTS) {
+            if (!post.isAbandoned || post.isActive || _inRegistry(wallet) || !vault.isBackupAbandoned(backup)) {
+                recoveryOutcomeWrong = true;
+            }
+        } else if (post.isAbandoned || !post.isActive || !_inRegistry(wallet)) {
+            recoveryOutcomeWrong = true;
+        }
+    }
+
+    /// @dev A backup the vault must reject: zero, the actor itself, or one it has blacklisted.
+    ///      `found` is false when a blacklisted backup was asked for but none exists yet.
+    function _invalidBackup(address actor, uint8 kind, uint8 seed) internal view returns (bool found, address bad) {
+        if (kind % 3 == 0) return (true, address(0));
+        if (kind % 3 == 1) return (true, actor);
+        for (uint256 i = 0; i < 3; i++) {
+            address b = address(backups[(uint256(seed) + i) % 3]);
+            if (vault.isBackupAbandoned(b)) return (true, b);
+        }
+        return (false, address(0));
+    }
+
+    /// @notice register / updateBackupAddress with a backup the vault must reject.
+    function action_invalidBackup(uint8 actorSeed, uint8 kind, uint8 seed, bool viaRegister) external {
+        EchidnaActor a = _actor(actorSeed);
+        (bool found, address bad) = _invalidBackup(address(a), kind, seed);
+        if (!found) return;
+
+        bytes memory data = viaRegister
+            ? abi.encodeCall(IAeternumVault.register, (bad, MIN_PERIOD))
+            : abi.encodeCall(IAeternumVault.updateBackupAddress, (bad));
+        if (a.exec(address(vault), 0, data)) invalidInputAccepted = true;
+    }
+
+    /// @notice register / updateInactivityPeriod with a period just outside [MIN, MAX].
+    function action_invalidPeriod(uint8 actorSeed, uint8 kind, bool viaRegister) external {
+        EchidnaActor a = _actor(actorSeed);
+        uint256 bad = kind % 2 == 0 ? MIN_PERIOD - 1 : MAX_PERIOD + 1;
+
+        bytes memory data = viaRegister
+            ? abi.encodeCall(IAeternumVault.register, (_backup(kind), bad))
+            : abi.encodeCall(IAeternumVault.updateInactivityPeriod, (bad));
+        if (a.exec(address(vault), 0, data)) invalidInputAccepted = true;
     }
 
     /// @notice Flip a backup between accepting and rejecting ETH.
@@ -370,6 +501,22 @@ contract AeternumVaultEchidna {
     /// @notice PROPERTY 10: successful owner activity on an active wallet leaves the failed-attempt counter at 0.
     function echidna_ownerActivityResetsFailedAttempts() external view returns (bool) {
         return !counterNotReset;
+    }
+
+    /// @notice PROPERTY 11: zero, self and blacklisted backups and out-of-range periods are always rejected.
+    function echidna_invalidInputsAlwaysRejected() external view returns (bool) {
+        return !invalidInputAccepted;
+    }
+
+    /// @notice PROPERTY 12: cancelRecovery fully unregisters the wallet (abandoned flag included) and
+    ///         refunds exactly the vault balance; an active or abandoned owner can always cancel.
+    function echidna_cancelRecoveryFullyUnregisters() external view returns (bool) {
+        return !cancelOutcomeWrong;
+    }
+
+    /// @notice PROPERTY 13: triggerRecovery outcomes are exact (see `_triggerAndCheck`).
+    function echidna_recoveryOutcomesAreExact() external view returns (bool) {
+        return !recoveryOutcomeWrong;
     }
 
     /// @dev Lets the contract receive ETH.
