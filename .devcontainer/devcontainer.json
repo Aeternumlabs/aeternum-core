@@ -10,6 +10,9 @@
     "ghcr.io/devcontainers/features/node:2": {}
   },
   "postCreateCommand": "curl -L https://foundry.paradigm.xyz | bash && export PATH=\"$HOME/.foundry/bin:$PATH\" && foundryup",
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:/home/vscode/.foundry/bin"
+  },
   "customizations": {
     "vscode": {
       "extensions": [
