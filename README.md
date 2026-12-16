@@ -329,6 +329,14 @@ After deploying the contract:
 - `block.timestamp` is used for inactivity comparisons. Validator manipulation is bounded to ~12 seconds — negligible for inactivity periods measured in days and months.
 - The external ETH transfer in `_executeRecovery` is acknowledged (Slither: reentrancy-eth). Exploitation is prevented by `nonReentrant` on `triggerRecovery`, balance zeroing before the call (CEI), and abandonment after `MAX_RECOVERY_ATTEMPTS` consecutive failures — eliminating the retry loop entirely.
 
+### Updates
+
+- **December 2026 — Recovery State and Failure Counter Fixes.** Addressed two externally reported issues affecting abandoned vaults and recovery retry handling. Abandoned vaults could previously accept owner operations without being reactivated or returned to the keeper registry, potentially leaving funds unrecoverable. Additionally, failed recovery attempts could persist across successful owner activity, resulting in premature abandonment and backup-address blacklisting. 
+
+  The fixes enforce active-wallet checks on owner operations and reset the failed recovery counter following successful owner activity. Re-registration after abandonment still initializes a fresh recovery configuration while preserving the vault's remaining balance.
+
+  Added regression tests and expanded Echidna invariant coverage. All 13 properties passed across a 50,000-call fuzzing campaign.
+
 ## Audit
 
 ### Internal Audit Reports
